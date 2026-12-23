@@ -137,7 +137,8 @@ type partialPlan struct {
 	// byKey indexes the victims by Workload, for a walk to find a victim that
 	// was offered before.
 	byKey map[workload.Reference]*victim
-	// done tells that the plan has nothing to try: no victim can shrink.
+	// done is set when shrinkPass found no shrinkable victim. The whole-eviction
+	// walk may expose a new one (see walkOrder).
 	done bool
 }
 
@@ -165,7 +166,6 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 	}
 	p.strategy.pCtx.shrinkingPlan = nil
 	if !slices.ContainsFunc(p.victims, (*victim).canShrink) {
-		// The search without partial preemption finds the same targets.
 		p.done = true
 		return nil
 	}
@@ -179,8 +179,18 @@ func (p *partialPlan) shrinkPass(ctx context.Context) []*Target {
 // preemption removed from the snapshot, in that order, for evictionPass: the fill-back
 // of the search reorders them. It returns nil if the plan has nothing to try.
 func (p *partialPlan) walkOrder(walked []*Target) []*Target {
-	if p == nil || p.done {
+	if p == nil {
 		return nil
+	}
+	if p.done {
+		// With ReclaimOnly, evicting a fixed local workload can make a
+		// shrinkable borrower eligible that the shrink pass never saw.
+		if p.strategy.fillBackVerify == nil || !slices.ContainsFunc(walked, func(t *Target) bool {
+			return shrinkablePodSet(t) != ""
+		}) {
+			return nil
+		}
+		p.done = false
 	}
 	return slices.Clone(walked)
 }
@@ -205,8 +215,8 @@ func (p *partialPlan) evictionPass(ctx context.Context, walked []*Target) []*Tar
 	for _, v := range p.victims {
 		p.setKeep(v, v.shrunk())
 	}
-	// The workload fits at the latest when all of these are evicted, as in the
-	// search without partial preemption.
+	// Even when the shrinks free enough quota, an eviction may still be
+	// required to justify reclaiming from another ClusterQueue.
 	fits := p.fits(ctx)
 	for i := 0; !fits && i < len(evictions); i++ {
 		p.setKeep(evictions[i], keepNone)
@@ -258,12 +268,19 @@ func shrinkablePodSet(candidate *Target) kueue.PodSetReference {
 
 // buildTargets fills back what the workload does not need, and returns the targets
 // for what the plan still takes from the victims. It returns nil if there are
-// none, or if the strategy does not accept them: it verifies them like the
-// targets of the search without partial preemption, so Fair Sharing verifies
-// them only with the FairSharingVerifyFinalTargets feature gate.
+// none, or if the strategy rejects the final targets.
 func (p *partialPlan) buildTargets(ctx context.Context) []*Target {
 	p.fillBack(ctx)
+	targets := p.currentTargets()
+	if len(targets) == 0 || !p.strategy.accepts(ctx, targets) {
+		return nil
+	}
+	return targets
+}
 
+// currentTargets describes the reductions already applied to the snapshot.
+// Build partial targets on copies so a rejected trial leaves the candidates intact.
+func (p *partialPlan) currentTargets() []*Target {
 	var targets []*Target
 	for _, v := range p.victims {
 		switch v.keep {
@@ -281,9 +298,6 @@ func (p *partialPlan) buildTargets(ctx context.Context) []*Target {
 			}
 			targets = append(targets, &target)
 		}
-	}
-	if len(targets) == 0 || !p.strategy.accepts(ctx, targets) {
-		return nil
 	}
 	return targets
 }
@@ -388,8 +402,17 @@ func (p *partialPlan) restore() {
 	}
 }
 
+// fits checks both capacity and dependencies between targets. Use the
+// side-effect-free check: rejecting a trial must not trigger a strategy fallback.
 func (p *partialPlan) fits(ctx context.Context) bool {
-	return workloadFits(ctx, p.strategy.pCtx, p.strategy.allowBorrowing)
+	if !workloadFits(ctx, p.strategy.pCtx, p.strategy.allowBorrowing) {
+		return false
+	}
+	if verify := p.strategy.fillBackVerify; verify != nil {
+		ok, _ := verify(p.currentTargets())
+		return ok
+	}
+	return true
 }
 
 func podSetRequestCount(info *workload.Info, podSet kueue.PodSetReference) int32 {
