@@ -108,10 +108,10 @@ type PreemptionStrategy struct {
 	// If nil, any target set that fits is valid. It returns whether the target set is valid
 	// and an optional failure reason.
 	verify func(targets []*Target) (bool, string)
-	// fillBackVerify makes the fill back keep a target whenever adding it
-	// back would leave a target set that fails this check. It is needed when
-	// a target is only valid because of another one, as in ReclaimOnly. If
-	// nil, the fill back only checks that the preemptor still fits.
+	// fillBackVerify checks dependencies between targets during fill-back
+	// and partial preemption. For example, ReclaimOnly may need a local
+	// reduction to justify a cross-queue target. Unlike verify, rejecting
+	// a trial here must not trigger a fallback. If nil, only fit is checked.
 	fillBackVerify func(targets []*Target) (bool, string)
 	// targetsByKey indexes candidates yielded via Candidates() by their workload key.
 	targetsByKey map[workload.Reference]*Target
